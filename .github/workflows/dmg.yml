@@ -22,10 +22,13 @@ jobs:
     steps:
       - name: Код репозитория (репозиторий в формате SHA-256, actions/checkout его не умеет)
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           git init -q --object-format=sha256 .
           git remote add origin "https://github.com/${{ github.repository }}"
-          git -c http.extraheader="AUTHORIZATION: bearer ${{ github.token }}" fetch -q --depth 1 origin "${{ github.sha }}"
+          B=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
+          git -c http.extraheader="AUTHORIZATION: basic $B" fetch -q --depth 1 origin "${{ github.sha }}"
           git checkout -q FETCH_HEAD
       - name: Сертификат Apple (если заданы секреты)
         run: packaging/macos/ci-keychain.sh
@@ -126,10 +129,13 @@ jobs:
     steps:
       - name: Код репозитория (репозиторий в формате SHA-256, actions/checkout его не умеет)
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           git init -q --object-format=sha256 .
           git remote add origin "https://github.com/${{ github.repository }}"
-          git -c http.extraheader="AUTHORIZATION: bearer ${{ github.token }}" fetch -q --depth 1 origin "${{ github.sha }}"
+          B=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
+          git -c http.extraheader="AUTHORIZATION: basic $B" fetch -q --depth 1 origin "${{ github.sha }}"
           git checkout -q FETCH_HEAD
       - uses: actions/download-artifact@v4
         with:
@@ -156,10 +162,13 @@ jobs:
     steps:
       - name: Код репозитория (репозиторий в формате SHA-256, actions/checkout его не умеет)
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           git init -q --object-format=sha256 .
           git remote add origin "https://github.com/${{ github.repository }}"
-          git -c http.extraheader="AUTHORIZATION: bearer ${{ github.token }}" fetch -q --depth 1 origin "${{ github.sha }}"
+          B=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
+          git -c http.extraheader="AUTHORIZATION: basic $B" fetch -q --depth 1 origin "${{ github.sha }}"
           git checkout -q FETCH_HEAD
       - name: Значки из логотипа (логотип хранится в секрете, не в репозитории)
         env:
