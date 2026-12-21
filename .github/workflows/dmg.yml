@@ -1,0 +1,175 @@
+# Выпуск: общий установщик и .dmg для macOS, плюс Windows, Linux и ISO из сборки Build — всё в выпуск по тегу
+name: DMG
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Выпуск (тег)"
+        default: "v1.0.0"
+      version:
+        description: "Версия программы, если тег — не номер версии (например, k-studio-v1.0.0 → 1.0.0)"
+        default: ""
+      build_run:
+        description: "Номер запуска сборки Build, из которого брать установщики для Mac"
+        required: true
+permissions:
+  contents: write
+  actions: read
+jobs:
+  dmg:
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Сертификат Apple (если заданы секреты)
+        run: packaging/macos/ci-keychain.sh
+        env:
+          MAC_CERT_P12_B64: ${{ secrets.MAC_CERT_P12_B64 }}
+          MAC_CERT_PASSWORD: ${{ secrets.MAC_CERT_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+      - name: Скачать установщики из выпуска
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p stage
+          VER="${{ inputs.version || inputs.tag }}"; VER="${VER#v}"
+          gh run download "${{ inputs.build_run }}" --repo "$GITHUB_REPOSITORY" -n k-studio-macos-15 -D dl-arm
+          gh run download "${{ inputs.build_run }}" --repo "$GITHUB_REPOSITORY" -n k-studio-macos-15-intel -D dl-intel
+          cp dl-arm/*-arm64.pkg dl-intel/*-x86_64.pkg stage/
+          ls -la stage
+      - name: Общий установщик для любых Mac (сам выбирает Intel или Apple Silicon)
+        run: |
+          VER="${{ inputs.version || inputs.tag }}"; VER="${VER#v}"
+          R="root/Library/Application Support/KStudio/.install"
+          for a in arm64 x86_64; do
+            pkgutil --expand-full "stage/KStudio-$VER-$a.pkg" "x-$a"
+            mkdir -p "$R/$a"
+            ditto "x-$a/Payload/K STUDIO.app" "$R/$a/K STUDIO.app"
+            file "$R/$a/K STUDIO.app/Contents/MacOS/KStudio"
+          done
+          pkgbuild --root root --scripts packaging/macos/universal-scripts --install-location / \
+            --identifier app.kulpdfstudio.installer --version "$VER" component.pkg
+          # обёртка: без выбора диска/места установки, без вопроса про Rosetta, ставится сразу в систему
+          cat > distribution.xml <<XML
+          <?xml version="1.0" encoding="utf-8"?>
+          <installer-gui-script minSpecVersion="2">
+            <title>K STUDIO</title>
+            <options customize="never" require-scripts="false" rootVolumeOnly="true" hostArchitectures="arm64,x86_64"/>
+            <domains enable_anywhere="false" enable_currentUserHome="false" enable_localSystem="true"/>
+            <choices-outline><line choice="app"/></choices-outline>
+            <choice id="app" visible="false" title="K STUDIO"><pkg-ref id="app.kulpdfstudio.installer"/></choice>
+            <pkg-ref id="app.kulpdfstudio.installer" version="$VER" onConclusion="none">component.pkg</pkg-ref>
+          </installer-gui-script>
+          XML
+          sed -i '' 's/^          //' distribution.xml
+          productbuild --distribution distribution.xml --package-path . "KStudio-$VER-macOS.pkg"
+          ls -la KStudio-*-macOS.pkg
+      - name: Подпись и нотаризация общего установщика (если заданы секреты)
+        env:
+          PKG_SIGN_ID: ${{ secrets.MAC_PKG_SIGN_ID }}
+        run: |
+          VER="${{ inputs.version || inputs.tag }}"; VER="${VER#v}"; P="KStudio-$VER-macOS.pkg"
+          if [ -z "$PKG_SIGN_ID" ]; then echo "Подпись выключена: нет MAC_PKG_SIGN_ID"; exit 0; fi
+          productsign --sign "$PKG_SIGN_ID" --timestamp "$P" signed.pkg && mv signed.pkg "$P"
+          pkgutil --check-signature "$P"
+          if [ -n "${NOTARY_PROFILE:-}" ]; then
+            xcrun notarytool submit "$P" --keychain-profile "$NOTARY_PROFILE" --wait
+            xcrun stapler staple "$P"
+            xcrun stapler validate "$P"
+            spctl --assess --type install -vv "$P"
+          else
+            echo "Нотаризация выключена: нет APPLE_ID / APPLE_TEAM_ID / APPLE_APP_PASSWORD"
+          fi
+      - name: Проверка общего установщика на Apple Silicon
+        run: |
+          VER="${{ inputs.version || inputs.tag }}"; VER="${VER#v}"
+          sudo rm -rf "/Applications/K STUDIO.app" "/Applications/Kul.PDF.STUDIO.app"
+          sudo installer -pkg "KStudio-$VER-macOS.pkg" -target / | grep -v "Registering\|^#"
+          file "/Applications/K STUDIO.app/Contents/MacOS/KStudio" | tee arch.txt
+          grep -q "arm64" arch.txt
+          "/Applications/K STUDIO.app/Contents/MacOS/KStudio" --selftest
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac-universal-pkg
+          path: KStudio-*-macOS.pkg
+      - name: Убрать связку ключей
+        if: always()
+        run: packaging/macos/ci-keychain.sh cleanup
+
+  test-intel:
+    needs: dmg
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: mac-universal-pkg
+      - name: Проверка общего установщика на Intel
+        run: |
+          sudo installer -pkg KStudio-*-macOS.pkg -target / | grep -v "Registering\|^#"
+          file "/Applications/K STUDIO.app/Contents/MacOS/KStudio" | tee arch.txt
+          grep -q "x86_64" arch.txt
+          "/Applications/K STUDIO.app/Contents/MacOS/KStudio" --selftest
+
+  publish:
+    needs: [dmg, test-intel]
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: mac-universal-pkg
+      - name: Собрать .dmg и добавить в выпуск
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VER="${{ inputs.version || inputs.tag }}"; VER="${VER#v}"
+          rm -rf dmg && mkdir dmg
+          cp "KStudio-$VER-macOS.pkg" "dmg/Установить K STUDIO.pkg"
+          cp packaging/macos/ПРОЧТИТЕ.txt dmg/
+          hdiutil create -volname "K STUDIO $VER" -srcfolder dmg -fs HFS+ -format UDZO -ov "KStudio-$VER-macOS.dmg"
+          hdiutil verify "KStudio-$VER-macOS.dmg"
+          # пользователь сверяет: shasum -a 256 -c SHA256SUMS-macOS.txt
+          shasum -a 256 "KStudio-$VER-macOS.dmg" "KStudio-$VER-macOS.pkg" > SHA256SUMS-macOS.txt
+          cat SHA256SUMS-macOS.txt
+          gh release upload "${{ inputs.tag }}" "KStudio-$VER-macOS.dmg" "KStudio-$VER-macOS.pkg" SHA256SUMS-macOS.txt --repo "$GITHUB_REPOSITORY" --clobber
+
+  other:
+    needs: [dmg, test-intel]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Значки из логотипа (логотип хранится в секрете, не в репозитории)
+        env:
+          LOGO_PNG_B64: ${{ secrets.LOGO_PNG_B64 }}
+        run: python3 -m pip install -q --break-system-packages pillow && python3 packaging/make_icons.py
+      - run: sudo apt-get update && sudo apt-get install -y xorriso
+      - uses: actions/download-artifact@v4
+        with:
+          name: mac-universal-pkg
+          path: release
+      - name: Windows и Linux из сборки Build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for a in k-studio-windows k-studio-linux; do
+            gh run download "${{ inputs.build_run }}" --repo "$GITHUB_REPOSITORY" -n "$a" -D release
+          done
+          ls -la release
+      - name: ISO (Linux, Windows и общий установщик Mac)
+        run: |
+          python3 packaging/set_version.py "${{ inputs.version || inputs.tag }}"
+          sh packaging/iso/make-iso.sh
+          cd build/iso && sha256sum -c --quiet SHA256SUMS && ls macos windows linux
+      - name: Добавить в выпуск
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd release
+          gh release upload "${{ inputs.tag }}" --repo "$GITHUB_REPOSITORY" --clobber \
+            *Setup.exe SHA256SUMS-windows.txt k-studio_*_amd64.deb k-studio-*.rpm k-studio-*-linux-x86_64.tar.xz \
+            SHA256SUMS-linux.txt KStudio-*.iso KStudio-*.iso.sha256
